@@ -192,11 +192,10 @@ class Canvas:
                 y0 += sy
 
     def circle(self, cx, cy, r, c):
-        for y in range(cy - r, cy + r + 1):
-            dy = y - cy
-            rem = r * r - dy * dy
-            dx = int(rem ** 0.5) if rem >= 0 else 0
-            self.hline(cx - dx, cx + dx, y, c)
+        # Filled disc, one horizontal span per row.
+        for dy in range(-r, r + 1):
+            half = math.isqrt(r * r - dy * dy)
+            self.hline(cx - half, cx + half, cy + dy, c)
 
     def ring(self, cx, cy, r, c):
         for a in range(360):
@@ -228,45 +227,51 @@ class Canvas:
                 self.hline(int(xs[k]), int(xs[k + 1]), y, c)
 
     def text(self, s, x, y, scale, c):
-        cx = x
+        # 5x7 bitmap font; every set bit paints one scale x scale block.
+        # Unknown glyphs fall back to "?".
+        pen = x
         for ch in s.upper():
-            g = FONT.get(ch, FONT['?'])
-            for row in range(7):
-                bits = g[row]
-                for col in range(5):
-                    if bits[col] == '#':
-                        self.fill_rect(cx + col * scale, y + row * scale,
-                                       cx + (col + 1) * scale,
+            glyph = FONT.get(ch, FONT["?"])
+            for row, bits in enumerate(glyph):
+                for col, bit in enumerate(bits):
+                    if bit == "#":
+                        self.fill_rect(pen + col * scale,
+                                       y + row * scale,
+                                       pen + (col + 1) * scale,
                                        y + (row + 1) * scale, c)
-            cx += 6 * scale
+            pen += 6 * scale
 
     def text_centre(self, s, cx, y, scale, c):
-        self.text(s, cx - text_w(s, scale) // 2, y, scale, c)
+        start = cx - (len(s) * 6 * scale) // 2
+        self.text(s, start, y, scale, c)
 
 
 # -------------------------------------------------------------- png write
 def write_png(cv, path):
-    raw = bytearray()
-    stride = W * 3
-    for y in range(H):
-        raw.append(0)
-        raw.extend(cv.px[y * stride:(y + 1) * stride])
+    # One PNG: signature, IHDR (8-bit RGB), a single IDAT holding every
+    # scanline with filter byte 0, then IEND. zlib level 6 is
+    # deterministic, so two runs write byte-identical files.
+    rows = bytearray()
+    row_bytes = W * 3
+    for row in range(H):
+        rows.append(0)
+        rows += cv.px[row * row_bytes:(row + 1) * row_bytes]
 
-    def chunk(typ, data):
-        out = struct.pack(">I", len(data)) + typ + data
-        out += struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
-        return out
+    def chunk(kind, payload):
+        body = kind + payload
+        return (struct.pack(">I", len(payload)) + body +
+                struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
 
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
-    data = b"".join([
-        b"\x89PNG\r\n\x1a\n",
-        chunk(b"IHDR", ihdr),
-        chunk(b"IDAT", zlib.compress(bytes(raw), 6)),
-        chunk(b"IEND", b""),
-    ])
-    with open(path, "wb") as f:
-        f.write(data)
-    return len(data)
+    signature = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    ihdr = struct.pack(">II", W, H) + bytes([8, 2, 0, 0, 0])
+    parts = [signature,
+             chunk(b"IHDR", ihdr),
+             chunk(b"IDAT", zlib.compress(bytes(rows), level=6)),
+             chunk(b"IEND", b"")]
+    blob = b"".join(parts)
+    with open(path, "wb") as handle:
+        handle.write(blob)
+    return len(blob)
 
 
 # ------------------------------------------------------------------ wrap
@@ -626,9 +631,9 @@ TIMELINE = [
     ("08:00", "SPAIN POLLS OPEN, 38M ELIGIBLE"),
     ("10:00", "PAKISTAN ANNOUNCES SAUDI DEPLOYMENT"),
     ("14:00", "IRAQ JAILS 7 FRENCH ISIS MEMBERS"),
-    ("17:30", "ANTONELLI WINS QATAR GP"),
+    ("17:30", "ANTONELLI WINS QATAR"),
     ("19:00", "SPAIN POLLS CLOSE, TURNOUT 79%"),
-    ("21:00", "PP+VOX CLEAR 176 SEATS"),
+    ("21:00", "PP+VOX: 176 SEATS"),
 ]
 
 
@@ -671,18 +676,29 @@ def draw_region_bar(cv):
 
 
 def draw_tide(cv):
-    cv.text("TIDE TABLE - THE DAY IN UTC", 16, 172, 1, NAVY)
-    cv.text("(TIMES APPROX.)", 1008 - text_w("(TIMES APPROX.)", 1), 172,
-            1, GREY)
-    cv.hline(16, 1007, 194, LINE)
-    cv.hline(16, 1007, 195, LINE)
-    for i, (t, ev) in enumerate(TIMELINE):
-        cx = 203 + i * 146
-        cv.text_centre(t, cx, 180, 1, NAVY)
-        cv.circle(cx, 194, 4, NAVY)
-        lines = wrap_words(ev, 24)
-        for j, ln in enumerate(lines[:2]):
-            cv.text_centre(ln, cx, 201 + j * 8, 1, GREY)
+    # Six events on one axis. Markers sit on an even grid so every event
+    # gets the same width; each label is wrapped to fit its own slot
+    # with a margin, so neighbours can never touch or read as one line.
+    axis_y = 194
+    first_x = 203
+    slot = 146
+    time_y = 180
+    label_y = 201
+    margin = 13  # px of clear space kept at each side of a label
+    heading = "TIDE TABLE - THE DAY IN UTC"
+    cv.text(heading, 16, 172, 1, NAVY)
+    note = "(TIMES APPROX.)"
+    cv.text(note, 1008 - text_w(note, 1), 172, 1, GREY)
+    cv.hline(16, 1007, axis_y, LINE)
+    cv.hline(16, 1007, axis_y + 1, LINE)
+    # Scale-1 glyphs are 6 px wide, so the char budget follows the slot.
+    budget = (slot - 2 * margin) // 6
+    for k, (when, what) in enumerate(TIMELINE):
+        cx = first_x + k * slot
+        cv.text_centre(when, cx, time_y, 1, NAVY)
+        cv.circle(cx, axis_y, 4, NAVY)
+        for j, ln in enumerate(wrap_words(what, budget)[:2]):
+            cv.text_centre(ln, cx, label_y + j * 8, 1, GREY)
 
 
 def badge_colour(p):
